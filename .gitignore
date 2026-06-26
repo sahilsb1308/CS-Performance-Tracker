@@ -1,0 +1,5 @@
+webhook_log.json
+*.json
+__pycache__/
+*.pyc
+.env
