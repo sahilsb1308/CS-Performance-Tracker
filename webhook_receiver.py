@@ -1,8 +1,7 @@
 """
 Limechat webhook receiver
-- conversation_resolved         → captures agent name
-- conversation_analytics_updated → captures FRT + resolution time
-Joins both on conversation_id and writes to Raw Data sheet.
+Writes daily per-agent stats to Raw Data tab (same structure as Agent performance sheet).
+Each day gets one row per agent; metrics update as conversations are resolved.
 
 Run: python webhook_receiver.py
 Tunnel: cloudflared tunnel --url http://localhost:5055
@@ -18,12 +17,33 @@ app = Flask(__name__)
 
 SPREADSHEET_ID       = '1ygomHocZA1erZeNCrQHAd6fXCSAZCCSKdjZ8-yJd0yE'
 RAW_DATA_TAB         = 'Raw Data'
-LOG_TAB              = 'Webhook Log'
 SERVICE_ACCOUNT_FILE = r'C:\Users\Sahil Gaur\Downloads\limechat-chat-tracker-63514de1e644.json'
 SCOPES               = ['https://www.googleapis.com/auth/spreadsheets']
 
-# In-memory store: conversation_id → {agent_name, channel, date, month}
-# Populated by conversation_resolved, consumed by conversation_analytics_updated
+# Agent name (lowercase) → 0-based column index in sheet (A=0)
+# Must match names as they appear in Limechat meta.assignee.name
+AGENT_COLUMNS = {
+    'neetu bhadoria': 1,
+    'riya saini':     7,
+    'tanya':          13,
+    'purnima':        19,
+    'abheet jamwal':  27,
+    'ayush':          33,
+    'himanshi':       41,
+    'fiza':           49,
+    'neha nihalia':   57,
+    'neha':           57,
+}
+
+# Column offsets within each agent block
+COL_COUNT      = 0
+COL_SCORE5     = 1
+COL_OVERALL    = 2
+# COL_ACTIVE   = 3  (manual — not from webhook)
+COL_FRT        = 4
+COL_RESOLUTION = 5
+
+# In-memory: conv_id → {agent_name, frt_sec, res_sec} from analytics event
 pending = {}
 
 
@@ -34,120 +54,168 @@ def get_sheets_service():
     return build('sheets', 'v4', credentials=creds)
 
 
-def get_month_label(dt):
-    months = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"]
-    return f"{months[dt.month - 1]}'{str(dt.year)[2:]}"
+def col_index_to_letter(idx):
+    letter = ''
+    while True:
+        letter = chr(65 + idx % 26) + letter
+        idx = idx // 26 - 1
+        if idx < 0:
+            break
+    return letter
 
 
-def parse_channel(raw):
-    ch = (raw or '').replace('Channel::', '')
-    return {'Api': 'WhatsApp', 'WebWidget': 'Web'}.get(ch, ch)
+def find_or_create_date_row(service, date_str):
+    """Find the row number for date_str in col A (1-indexed). Creates it if missing."""
+    result = service.spreadsheets().values().get(
+        spreadsheetId=SPREADSHEET_ID,
+        range=f"'{RAW_DATA_TAB}'!A:A"
+    ).execute()
+    rows = result.get('values', [])
+
+    for i, row in enumerate(rows):
+        if row and row[0] == date_str:
+            return i + 1  # 1-indexed
+
+    # Not found — append new row with date in col A
+    new_row_num = len(rows) + 1
+    service.spreadsheets().values().update(
+        spreadsheetId=SPREADSHEET_ID,
+        range=f"'{RAW_DATA_TAB}'!A{new_row_num}",
+        valueInputOption='RAW',
+        body={'values': [[date_str]]}
+    ).execute()
+    return new_row_num
 
 
 def seconds_to_hhmm(seconds):
-    if seconds is None or seconds == '':
-        return ''
+    if not seconds:
+        return None
     try:
         s = float(seconds)
         h = int(s // 3600)
         m = int((s % 3600) // 60)
         return f"{h}:{m:02d}"
     except Exception:
-        return ''
+        return None
 
 
-def write_row(row):
-    svc = get_sheets_service()
-    svc.spreadsheets().values().append(
+def running_avg_hhmm(old_hhmm, old_count, new_seconds):
+    """Compute new running average given old H:MM string, old count, and new value in seconds."""
+    try:
+        new_val = float(new_seconds)
+        if old_hhmm and old_count > 0:
+            parts = str(old_hhmm).split(':')
+            old_sec = int(parts[0]) * 3600 + int(parts[1]) * 60
+            avg_sec = (old_sec * old_count + new_val) / (old_count + 1)
+        else:
+            avg_sec = new_val
+        h = int(avg_sec // 3600)
+        m = int((avg_sec % 3600) // 60)
+        return f"{h}:{m:02d}"
+    except Exception:
+        return seconds_to_hhmm(new_seconds)
+
+
+def update_agent_metrics(service, row_num, agent_col_start, frt_sec, res_sec):
+    """Read current values for agent, update count + running averages, write back."""
+    count_col  = col_index_to_letter(agent_col_start + COL_COUNT)
+    frt_col    = col_index_to_letter(agent_col_start + COL_FRT)
+    res_col    = col_index_to_letter(agent_col_start + COL_RESOLUTION)
+
+    # Read current values
+    read_range = f"'{RAW_DATA_TAB}'!{count_col}{row_num}:{res_col}{row_num}"
+    result = service.spreadsheets().values().get(
         spreadsheetId=SPREADSHEET_ID,
-        range=f"'{RAW_DATA_TAB}'!A:I",
+        range=read_range
+    ).execute()
+    current = (result.get('values') or [[]])[0]
+
+    def get(idx):
+        return current[idx] if idx < len(current) else None
+
+    old_count  = int(get(COL_COUNT) or 0)
+    old_frt    = get(COL_FRT)
+    old_res    = get(COL_RESOLUTION)
+
+    new_count  = old_count + 1
+    new_frt    = running_avg_hhmm(old_frt, old_count, frt_sec) if frt_sec else old_frt
+    new_res    = running_avg_hhmm(old_res, old_count, res_sec) if res_sec else old_res
+
+    # Build update row (6 cols: Count, Score5, Overall, ActiveHrs, FRT, Resolution)
+    row_vals = [get(0), get(1), get(2), get(3), get(4), get(5)]
+    row_vals[COL_COUNT]      = new_count
+    row_vals[COL_FRT]        = new_frt or ''
+    row_vals[COL_RESOLUTION] = new_res or ''
+
+    write_range = f"'{RAW_DATA_TAB}'!{count_col}{row_num}:{col_index_to_letter(agent_col_start + 5)}{row_num}"
+    service.spreadsheets().values().update(
+        spreadsheetId=SPREADSHEET_ID,
+        range=write_range,
         valueInputOption='USER_ENTERED',
-        insertDataOption='INSERT_ROWS',
-        body={'values': [row]}
+        body={'values': [row_vals]}
     ).execute()
 
+    print(f"  → Updated row {row_num}: count={new_count} FRT={new_frt} Res={new_res}")
 
-def log_to_sheet(event, payload):
-    try:
-        svc = get_sheets_service()
-        # Ensure log tab exists
-        meta = svc.spreadsheets().get(spreadsheetId=SPREADSHEET_ID).execute()
-        tabs = [s['properties']['title'] for s in meta['sheets']]
-        if LOG_TAB not in tabs:
-            svc.spreadsheets().batchUpdate(
-                spreadsheetId=SPREADSHEET_ID,
-                body={'requests': [{'addSheet': {'properties': {'title': LOG_TAB}}}]}
-            ).execute()
-            svc.spreadsheets().values().update(
-                spreadsheetId=SPREADSHEET_ID,
-                range=f"'{LOG_TAB}'!A1:C1",
-                valueInputOption='RAW',
-                body={'values': [['Timestamp', 'Event', 'Raw Payload']]}
-            ).execute()
-        svc.spreadsheets().values().append(
-            spreadsheetId=SPREADSHEET_ID,
-            range=f"'{LOG_TAB}'!A:C",
-            valueInputOption='USER_ENTERED',
-            insertDataOption='INSERT_ROWS',
-            body={'values': [[datetime.now(timezone.utc).isoformat(), event, json.dumps(payload)]]}
-        ).execute()
-    except Exception as e:
-        print(f"  [log error] {e}")
+
+def resolve_agent_column(agent_name):
+    key = agent_name.strip().lower()
+    if key in AGENT_COLUMNS:
+        return AGENT_COLUMNS[key]
+    # Partial match fallback
+    for k, v in AGENT_COLUMNS.items():
+        if k in key or key in k:
+            return v
+    return None
 
 
 def handle_resolved(payload):
-    conv_id    = str(payload.get('id') or payload.get('conversation_id') or '')
     assignee   = (payload.get('meta') or {}).get('assignee') or {}
-    agent_name = assignee.get('name') or 'Unassigned'
-    channel    = parse_channel(payload.get('channel', ''))
-
-    resolved_unix = payload.get('timestamp')
-    resolved_dt   = datetime.fromtimestamp(resolved_unix, tz=timezone.utc) if resolved_unix else datetime.now(timezone.utc)
-    date_str      = resolved_dt.strftime('%Y-%m-%d')
-    month_label   = get_month_label(resolved_dt)
-
-    pending[conv_id] = {
-        'agent_name': agent_name,
-        'channel':    channel,
-        'date':       date_str,
-        'month':      month_label,
-        'conv_id':    conv_id,
-    }
-    print(f"  → Stored resolved: {conv_id} | {agent_name} | {channel}")
+    agent_name = assignee.get('name') or ''
+    conv_id    = str(payload.get('id') or '')
+    pending[conv_id] = {'agent_name': agent_name}
+    print(f"  → Stored resolved conv {conv_id}: {agent_name}")
 
 
 def handle_analytics(payload):
     if not payload.get('is_resolved'):
-        return  # skip unresolved analytics updates
+        return
 
-    conv_id = str(payload.get('conversation_id') or payload.get('id') or '')
-    info    = pending.pop(conv_id, {})
+    conv_id  = str(payload.get('conversation_id') or payload.get('id') or '')
+    info     = pending.pop(conv_id, {})
+    agent_name = info.get('agent_name', '')
 
-    agent_name  = info.get('agent_name', 'Unknown')
-    channel     = info.get('channel', '')
-    date_str    = info.get('date', datetime.now(timezone.utc).strftime('%Y-%m-%d'))
-    month_label = info.get('month', '')
+    if not agent_name:
+        print(f"  → No agent name for conv {conv_id}, skipping")
+        return
+
+    agent_col = resolve_agent_column(agent_name)
+    if agent_col is None:
+        print(f"  → Unknown agent: '{agent_name}', skipping")
+        return
 
     frt_sec = payload.get('first_agent_frt') or payload.get('adjusted_company_frt')
     res_sec = payload.get('overall_resolution_time') or payload.get('adjusted_company_resolution_time')
 
-    frt_fmt = seconds_to_hhmm(frt_sec)
-    res_fmt = seconds_to_hhmm(res_sec)
+    resolved_ts = payload.get('timestamp') or payload.get('updated_at')
+    if isinstance(resolved_ts, (int, float)):
+        resolved_dt = datetime.fromtimestamp(resolved_ts, tz=timezone.utc)
+    else:
+        resolved_dt = datetime.now(timezone.utc)
+    date_str = resolved_dt.astimezone(timezone.utc).strftime('%Y-%m-%d')
 
-    row = [date_str, month_label, agent_name, channel, conv_id, '', '', frt_fmt, res_fmt]
-    write_row(row)
-    print(f"  → Written to sheet: {date_str} | {agent_name} | {channel} | FRT {frt_fmt} | Res {res_fmt}")
+    svc = get_sheets_service()
+    row_num = find_or_create_date_row(svc, date_str)
+    update_agent_metrics(svc, row_num, agent_col, frt_sec, res_sec)
+    print(f"  → {date_str} | {agent_name} | col {col_index_to_letter(agent_col)}")
 
 
 @app.route("/webhook/limechat", methods=["POST"])
 def limechat_webhook():
     payload = request.get_json(silent=True) or {}
     event   = payload.get('event', '')
-
-    now = datetime.now(timezone.utc).isoformat()
+    now     = datetime.now(timezone.utc).isoformat()
     print(f"\n[{now}] Event: {event}")
-
-    log_to_sheet(event, payload)
 
     try:
         if event == 'conversation_resolved':
@@ -167,5 +235,5 @@ def health():
 
 if __name__ == "__main__":
     print("Limechat webhook receiver running on http://0.0.0.0:5055")
-    print(f"Writing to sheet: {SPREADSHEET_ID} → '{RAW_DATA_TAB}'\n")
+    print(f"Sheet: {SPREADSHEET_ID} → '{RAW_DATA_TAB}'\n")
     app.run(host="0.0.0.0", port=5055, debug=False)
