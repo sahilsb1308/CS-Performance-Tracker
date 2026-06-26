@@ -1,132 +1,167 @@
-// Limechat → Google Sheets webhook receiver
-// Deploy as: Web app | Execute as: Me | Who has access: Anyone
+// Limechat → Google Sheets (Agent performance Raw Data tab)
+// Deploy: Web app | Execute as: Me | Who has access: Anyone
+// Paste the /exec URL into Limechat webhook settings
 
 var SPREADSHEET_ID = '1ygomHocZA1erZeNCrQHAd6fXCSAZCCSKdjZ8-yJd0yE';
-var RAW_DATA_SHEET = 'Raw Data';
+var RAW_DATA_TAB   = 'Raw Data';
+
+// Agent name (lowercase) → 0-based column index (A=0)
+var AGENT_COLUMNS = {
+  'neetu bhadoria': 1,
+  'riya saini':     7,
+  'tanya':          13,
+  'purnima':        19,
+  'abheet jamwal':  27,
+  'ayush':          33,
+  'himanshi':       41,
+  'fiza':           49,
+  'neha nihalia':   57,
+  'neha':           57,
+};
+
+// Offsets within each agent block
+var COL_COUNT = 0;
+var COL_FRT   = 4;
+var COL_RES   = 5;
+
+// Temporary cross-event store: convId → agentName
+// (conversation_resolved fires before conversation_analytics_updated)
+var cache = CacheService.getScriptCache();
 
 function doPost(e) {
   try {
     var payload = JSON.parse(e.postData.contents);
-    logRawPayload(payload);
+    var event   = payload.event || '';
 
-    var event = payload.event || '';
+    logEvent(event, payload);
+
     if (event === 'conversation_resolved') {
-      writeToRawData(payload);
+      storeAgentName(payload);
+    } else if (event === 'conversation_analytics_updated') {
+      handleAnalytics(payload);
     }
 
     return ContentService.createTextOutput(JSON.stringify({ status: 'received' }))
       .setMimeType(ContentService.MimeType.JSON);
-
   } catch (err) {
-    logError(err, e);
+    logError(err);
     return ContentService.createTextOutput(JSON.stringify({ status: 'error', message: err.toString() }))
       .setMimeType(ContentService.MimeType.JSON);
   }
 }
 
-function writeToRawData(payload) {
-  var ss = SpreadsheetApp.openById(SPREADSHEET_ID);
-  var sheet = ss.getSheetByName(RAW_DATA_SHEET);
-
-  // Agent name from meta.assignee
-  var agentName = (payload.meta && payload.meta.assignee && payload.meta.assignee.name)
-    ? payload.meta.assignee.name
-    : 'Unassigned';
-
-  // Channel — strip "Channel::" prefix
-  var channel = (payload.channel || '').replace('Channel::', '');
-  if (channel === 'Api') channel = 'WhatsApp';
-  if (channel === 'WebWidget') channel = 'Web';
-
-  // Resolved timestamp (Unix seconds → Date)
-  var resolvedAt = payload.timestamp ? new Date(payload.timestamp * 1000) : new Date();
-  var date  = Utilities.formatDate(resolvedAt, 'Asia/Kolkata', 'yyyy-MM-dd');
-  var month = getMonthLabel(resolvedAt);
-
-  var convId = payload.id || payload.conversation_id || '';
-
-  // FRT: time between first customer message and first agent reply (minutes)
-  var frtMin = calcFRT(payload.messages);
-
-  // Resolution time: first customer message → resolved (minutes)
-  var resMin = calcResolutionTime(payload.messages, payload.timestamp);
-
-  sheet.appendRow([date, month, agentName, channel, convId, '', '', frtMin, resMin]);
-}
-
-function calcFRT(messages) {
-  if (!messages || messages.length === 0) return '';
-  // message_type 0 = customer, 1 = agent
-  var customerMsg = null;
-  var agentMsg = null;
-  for (var i = 0; i < messages.length; i++) {
-    var m = messages[i];
-    if (m.message_type === 0 && !customerMsg) customerMsg = m;
-    if (m.message_type === 1 && !agentMsg) agentMsg = m;
-    if (customerMsg && agentMsg) break;
+function storeAgentName(payload) {
+  var convId    = String(payload.id || payload.conversation_id || '');
+  var assignee  = (payload.meta || {}).assignee || {};
+  var agentName = assignee.name || '';
+  if (convId && agentName) {
+    cache.put('conv_' + convId, agentName, 3600); // store for 1 hour
   }
-  if (!customerMsg || !agentMsg) return '';
-  var diff = (agentMsg.created_at - customerMsg.created_at) / 60;
-  return Math.round(diff * 100) / 100;
 }
 
-function calcResolutionTime(messages, resolvedTimestamp) {
-  if (!messages || messages.length === 0 || !resolvedTimestamp) return '';
-  // Find first customer message
-  var firstMsg = null;
-  for (var i = 0; i < messages.length; i++) {
-    if (messages[i].message_type === 0) { firstMsg = messages[i]; break; }
+function handleAnalytics(payload) {
+  if (!payload.is_resolved) return;
+
+  var convId    = String(payload.conversation_id || payload.id || '');
+  var agentName = cache.get('conv_' + convId) || '';
+
+  if (!agentName) return;
+
+  var agentCol = resolveAgentCol(agentName);
+  if (agentCol === null) {
+    logError('Unknown agent: ' + agentName);
+    return;
   }
-  if (!firstMsg) return '';
-  var diff = (resolvedTimestamp - firstMsg.created_at) / 60;
-  return Math.round(diff * 100) / 100;
+
+  // Date in IST
+  var resolvedTs = payload.timestamp || payload.updated_at;
+  var date = resolvedTs
+    ? Utilities.formatDate(new Date(resolvedTs * 1000), 'Asia/Kolkata', 'yyyy-MM-dd')
+    : Utilities.formatDate(new Date(), 'Asia/Kolkata', 'yyyy-MM-dd');
+
+  var frtSec = payload.first_agent_frt || payload.adjusted_company_frt || null;
+  var resSec = payload.overall_resolution_time || payload.adjusted_company_resolution_time || null;
+
+  var ss    = SpreadsheetApp.openById(SPREADSHEET_ID);
+  var sheet = ss.getSheetByName(RAW_DATA_TAB);
+  var rowNum = findOrCreateDateRow(sheet, date);
+
+  updateAgentCell(sheet, rowNum, agentCol, frtSec, resSec);
 }
 
-function getMonthLabel(date) {
-  var months = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
-  return months[date.getMonth()] + "'" + String(date.getFullYear()).slice(2);
-}
-
-function logRawPayload(payload) {
-  var ss = SpreadsheetApp.openById(SPREADSHEET_ID);
-  var logSheet = ss.getSheetByName('Webhook Log');
-  if (!logSheet) {
-    logSheet = ss.insertSheet('Webhook Log');
-    logSheet.appendRow(['Timestamp', 'Event', 'Raw Payload']);
+function resolveAgentCol(name) {
+  var key = name.trim().toLowerCase();
+  if (AGENT_COLUMNS[key] !== undefined) return AGENT_COLUMNS[key];
+  for (var k in AGENT_COLUMNS) {
+    if (key.indexOf(k) !== -1 || k.indexOf(key) !== -1) return AGENT_COLUMNS[k];
   }
-  logSheet.appendRow([new Date().toISOString(), payload.event || '', JSON.stringify(payload)]);
+  return null;
 }
 
-function logError(err, e) {
-  var ss = SpreadsheetApp.openById(SPREADSHEET_ID);
-  var logSheet = ss.getSheetByName('Webhook Log');
-  if (!logSheet) {
-    logSheet = ss.insertSheet('Webhook Log');
-    logSheet.appendRow(['Timestamp', 'Event', 'Raw Payload']);
+function findOrCreateDateRow(sheet, dateStr) {
+  var colA = sheet.getRange('A:A').getValues();
+  for (var i = 0; i < colA.length; i++) {
+    if (colA[i][0] === dateStr) return i + 1; // 1-indexed
   }
-  logSheet.appendRow([new Date().toISOString(), 'ERROR: ' + err.toString(), e ? JSON.stringify(e.postData) : '']);
+  // Not found — write new date in next empty row
+  var nextRow = colA.filter(function(r) { return r[0] !== ''; }).length + 1;
+  sheet.getRange(nextRow, 1).setValue(dateStr);
+  return nextRow;
+}
+
+function updateAgentCell(sheet, rowNum, agentColIdx, frtSec, resSec) {
+  // Read current 6 cols for this agent
+  var startCol = agentColIdx + 1; // Sheets API is 1-indexed
+  var range    = sheet.getRange(rowNum, startCol, 1, 6);
+  var vals     = range.getValues()[0];
+
+  var oldCount = parseInt(vals[COL_COUNT]) || 0;
+  var newCount = oldCount + 1;
+
+  vals[COL_COUNT] = newCount;
+  if (frtSec) vals[COL_FRT] = runningAvgHHMM(vals[COL_FRT], oldCount, frtSec);
+  if (resSec) vals[COL_RES] = runningAvgHHMM(vals[COL_RES], oldCount, resSec);
+
+  range.setValues([vals]);
+}
+
+function runningAvgHHMM(oldVal, oldCount, newSeconds) {
+  try {
+    var newSec = parseFloat(newSeconds);
+    var oldSec = 0;
+    if (oldVal && oldCount > 0) {
+      var parts = String(oldVal).split(':');
+      oldSec = parseInt(parts[0]) * 3600 + parseInt(parts[1] || 0) * 60;
+    }
+    var avgSec = oldCount > 0 ? (oldSec * oldCount + newSec) / (oldCount + 1) : newSec;
+    var h = Math.floor(avgSec / 3600);
+    var m = Math.floor((avgSec % 3600) / 60);
+    return h + ':' + (m < 10 ? '0' : '') + m;
+  } catch(e) {
+    return oldVal || '';
+  }
+}
+
+function logEvent(event, payload) {
+  try {
+    var ss   = SpreadsheetApp.openById(SPREADSHEET_ID);
+    var log  = ss.getSheetByName('Webhook Log') || ss.insertSheet('Webhook Log');
+    if (log.getLastRow() === 0) log.appendRow(['Timestamp', 'Event', 'Payload']);
+    log.appendRow([new Date().toISOString(), event, JSON.stringify(payload)]);
+  } catch(e) {}
+}
+
+function logError(err) {
+  try {
+    var ss  = SpreadsheetApp.openById(SPREADSHEET_ID);
+    var log = ss.getSheetByName('Webhook Log') || ss.insertSheet('Webhook Log');
+    log.appendRow([new Date().toISOString(), 'ERROR', err.toString()]);
+  } catch(e) {}
 }
 
 function testSheetAccess() {
-  var ss = SpreadsheetApp.openById(SPREADSHEET_ID);
-  Logger.log('Connected to: ' + ss.getName());
-  var sheet = ss.getSheetByName(RAW_DATA_SHEET);
-  Logger.log('Raw Data sheet: ' + (sheet ? 'found' : 'NOT FOUND'));
-}
-
-// Test with the sample payload Limechat provided
-function testSamplePayload() {
-  var samplePayload = {
-    "event": "conversation_resolved",
-    "id": 316,
-    "conversation_id": 316,
-    "channel": "Channel::WebWidget",
-    "timestamp": 1657536100,
-    "meta": { "assignee": null },
-    "messages": [
-      { "id": 916, "message_type": 0, "created_at": 1657063941 }
-    ]
-  };
-  writeToRawData(samplePayload);
-  Logger.log('Test row written to Raw Data');
+  var ss    = SpreadsheetApp.openById(SPREADSHEET_ID);
+  var sheet = ss.getSheetByName(RAW_DATA_TAB);
+  Logger.log('Sheet: ' + ss.getName());
+  Logger.log('Raw Data tab: ' + (sheet ? 'found' : 'NOT FOUND'));
 }
